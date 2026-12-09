@@ -13,3 +13,11 @@ def test_no_more_than_two_followups():
 
 def test_finalize_after_last_question():
     assert decide(PolicyInput("complete", 0, 2, 4, 5)) == NextStep.FINALIZE
+
+
+def test_total_question_budget():
+    # 10 основных + 10 уточнений = 20: дальше уточнять нельзя, хотя по вопросу лимит не исчерпан
+    assert decide(PolicyInput("partial", 0, 2, 5, 10, followups_total=9)) == NextStep.FOLLOWUP
+    assert decide(PolicyInput("partial", 0, 2, 5, 10, followups_total=10)) == NextStep.NEXT_QUESTION
+    # 20 основных вопросов — уточнений не остаётся
+    assert decide(PolicyInput("partial", 0, 2, 0, 20)) == NextStep.NEXT_QUESTION

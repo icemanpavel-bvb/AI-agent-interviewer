@@ -1,8 +1,10 @@
 # Архитектура: AI-ассистент первичного интервью кандидатов
 
-> TEAM-12 · версия 0.3 (12.11.2026: четыре сценария и демо-страница; 10.11: модель, проверка по пунктам) · черновик архитектуры
-> Журнал решений: `docs/decisions.md`
-> Основание: `01_PROJECT_CHARTER_Устав_и_паспорт_AI-системы.docx`, `TEAM-12. БТ и User Story.docx`, BPMN `diagram_5.svg`.
+> TEAM-12 · версия 0.4 (09.12.2026: переработка под ТЗ v3 HireOS — оценка по критериям, кабинет рекрутера, SQLite, заглушка Core) · 0.3 (12.11.2026: четыре сценария и демо-страница)
+> Журнал решений: `docs/decisions.md` (соответствие пунктам ТЗ — D-018)
+> Основание: ТЗ v3 «Диалоговый ИИ-ассистент HireOS…» (01.12.2026), устав и БТ команды, BPMN `diagram_5.svg`.
+>
+> **Что изменилось в 0.4.** Агент ставит **предварительную оценку** по критериям (D-015): балл только из шкалы сценария (enum в JSON-схеме), каждая цитата проверяется кодом. Хранение — SQLite через SQLAlchemy (D-016), без PostgreSQL и Alembic. HireOS Core — заглушка `LocalCore` (D-017). PDF — fpdf2. Разделы ниже, где это расходится с текстом, уточнены; актуальные статусы и API — в §5 и §10.
 > Исходники схем лежат в `docs/diagrams/*.mmd` (Mermaid), там же готовые `*.svg` / `*.png` для отчётов.
 
 ---
@@ -103,9 +105,13 @@
 
 ![Статусы](diagrams/03_application_status.svg)
 
-Статусы соответствуют BPMN-схеме команды. Переходы `APPROVED`, `REJECTED`, `POSTPONED` и `RESUME_REJECTED`
-выполняются **только по действию рекрутера** (Human-in-the-loop). Разрешённые переходы перечислены в одной таблице в коде
-(`application/status.py`), недопустимый переход возвращает ошибку 409.
+Статусы в коде (`services/applications.py`, `STATUS_LABELS`):
+`NEW → INVITED → IN_PROGRESS → REPORT_PENDING → REPORT_READY → UNDER_REVIEW / POSTPONED → APPROVED | REJECTED`,
+плюс `CONSENT_DECLINED` (кандидат отказался от интервью) и `EXPIRED` (ссылка истекла за 3 дня). `REPORT_PENDING` — протокол
+формируется или модель была недоступна: фоновая задача повторяет попытку. `POSTPONED` — рекрутер отложил на 1–2 рабочих дня;
+по сроку приходит уведомление и статус меняется на `UNDER_REVIEW`. Переходы `APPROVED`, `REJECTED`, `POSTPONED`
+выполняются **только по действию рекрутера** (Human Gate); решение уходит кандидату только после подтверждения текста,
+недопустимое действие возвращает 409.
 
 Персональные данные (ФИО, контакты, резюме) принадлежат `Candidate`; диалог, протокол и решение принадлежат `Application`.
 Один кандидат на двух вакансиях — это два независимых приложения (Устав, §7.1).
@@ -201,7 +207,7 @@
 - каждый вызов — короткий отдельный запрос, без истории всего диалога;
 - неизменная часть промпта (системный промпт, вопрос, пункты проверки) в начале, ответ кандидата в конце — тогда начало берётся из кэша (0,15 с вместо ~35 с);
 - официальный шаблон модели сам добавляет служебный блок ~1000 токенов; шаблон не меняем, блок кэшируется;
-- `temperature: 0`, ответ по JSON-схеме, `num_predict` около 200, `num_ctx` 4096;
+- `temperature: 0`, ответ по JSON-схеме, `num_predict` 600 (ограничитель; длина цитат ограничена схемой), `num_ctx` 4096;
 - Ollama в системе (не в Docker) с `OLLAMA_KEEP_ALIVE=30m`, `OLLAMA_NUM_PARALLEL=1`; при старте бэкенда — прогревочный запрос;
 - в памяти одна модель (16 ГБ RAM): она же строит протокол в фоне.
 
@@ -224,6 +230,39 @@ RAG имеет смысл добавить, если появится больш
 - Срок хранения ПДн и удаление по запросу — задача Scheduler (настраиваемый retention).
 
 ## 10. API (основные эндпоинты)
+
+Актуально на 09.12.2026; полный список — `http://127.0.0.1:8000/docs`. Ошибки: `{detail, category, ok: false}`,
+категории `model | core | storage | access | conflict | expired | validation` (НФТ-03).
+
+**Кандидат** (доступ по токену из ссылки; 404 — ссылки нет, 410 — истекла):
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/api/v1/interview/{token}` | Состояние: ждёт ли согласия, прогресс, история |
+| POST | `/api/v1/interview/{token}/consent` | `{accept: bool}` — согласие или отказ |
+| POST | `/api/v1/interview/{token}/messages` | `{text, request_id}` — повтор с тем же `request_id` не создаёт дубль |
+| POST | `/api/v1/interview/{token}/stop` | Завершить досрочно |
+| GET / POST | `/api/v1/demo/*` | Только при `DEMO_MODE`: сценарии, модели, старт демо |
+
+**Рекрутер** (Bearer-токен после `/auth/login`, все данные в пределах своей организации):
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST / GET | `/api/v1/auth/login`, `/api/v1/auth/me` | Вход, текущий пользователь |
+| GET / POST | `/api/v1/vacancies`, `/api/v1/vacancies/{id}` | Вакансии |
+| POST | `/api/v1/vacancies/scenario/check` | Проверка полноты сценария |
+| PUT / POST | `/api/v1/vacancies/{id}/draft`, `/api/v1/vacancies/{id}/publish` | Черновик сценария, публикация версии (409 со списком недостающего) |
+| GET / POST | `/api/v1/applications`, `/api/v1/applications/{id}` | Отклики, карточка отклика |
+| POST | `/api/v1/applications/{id}/invite` | `{idempotency_key, model}` — приглашение со ссылкой на 3 дня через Core |
+| GET | `/api/v1/applications/{id}/protocol.json` / `protocol.pdf` `?version=` | Протокол нужной версии |
+| POST | `/api/v1/applications/{id}/protocol/retry` | Повторить формирование протокола |
+| POST | `/api/v1/applications/{id}/corrections` | `{criterion_id, score, justification, reason}` → новая версия протокола |
+| POST | `/api/v1/applications/{id}/decisions` | `{action: invite\|reject}` — черновик сообщения |
+| PATCH / POST | `/api/v1/applications/decisions/{id}`, `…/confirm`, `…/send` | Правка, подтверждение текста, отправка |
+| POST | `/api/v1/applications/{id}/postpone` | `{days: 1\|2}` — отложить на рабочие дни |
+| GET / POST | `/api/v1/notifications`, `/api/v1/notifications/read` | Уведомления |
+
+<details><summary>Первоначальный проект API (ноябрь 2026, для истории)</summary>
 
 **Кандидат** (доступ по токену из ссылки):
 
@@ -249,6 +288,8 @@ RAG имеет смысл добавить, если появится больш
 | GET | `/api/v1/applications/{id}/report.pdf` | PDF |
 | POST | `/api/v1/applications/{id}/decision` | `{action: approve\|reject\|postpone, comment, postpone_days}` |
 
+</details>
+
 ## 11. Оценка качества (eval)
 
 Метрики берутся из guardrails Устава и проверяются автоматически на синтетических диалогах (`eval/datasets/`):
@@ -267,13 +308,13 @@ RAG имеет смысл добавить, если появится больш
 
 | Слой | Выбор | Почему |
 |---|---|---|
-| Backend | Python 3.11, FastAPI, Pydantic v2, SQLAlchemy 2 + Alembic | Стандарт для LLM-проектов, async, автодокументация OpenAPI |
-| БД | PostgreSQL 16 | JSONB, блокировки строк, бесплатно |
-| Фоновые задачи | FastAPI BackgroundTasks + APScheduler | Без Redis и брокера; при росте → arq/Celery |
-| LLM | Ollama + GigaChat 3.1 Lightning (Q4_K_M), `httpx` | 0 ₽, локально, быстро на CPU |
-| PDF | WeasyPrint + Jinja2 | HTML-шаблон, кириллица без проблем |
-| Frontend | React + TypeScript + Vite, TanStack Query | Две зоны в одном SPA |
-| Уведомления | SMTP (aiosmtplib), опционально Telegram Bot API | Бесплатно |
+| Backend | Python 3.11, FastAPI, Pydantic v2, SQLAlchemy 2 (синхронно) | Стандарт для LLM-проектов, автодокументация OpenAPI |
+| БД | SQLite (WAL) — `storage/hireos.db`; PostgreSQL — сменой `DATABASE_URL` | Без установки сервера БД (D-016) |
+| Фоновые задачи | FastAPI BackgroundTasks + поток `Sweeper` (`jobs/scheduler.py`) | Протокол после интервью; напоминания, истечение ссылок, повтор протокола |
+| LLM | Ollama + GigaChat 3.1 Lightning (Q4_K_M) и облачные модели по `llm_keys.json` с автоматической сменой (D-013, D-014) | Локально бесплатно, облако — быстрее |
+| PDF | fpdf2 + шрифты DejaVu | Чистый Python, кириллица, без системных библиотек |
+| Frontend | React + TypeScript + Vite | Кандидат, демо и кабинет рекрутера в одном SPA |
+| Уведомления и сообщения кандидату | через HireOS Core; сейчас заглушка `LocalCore` (D-017) | Нет доступа к настоящему Core |
 | Инфраструктура | Docker Compose: `db`, `backend`, `frontend` (nginx), `ollama` | Запуск одной командой |
 | Качество | pytest, ruff, mypy, GitHub Actions | |
 

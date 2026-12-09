@@ -20,7 +20,7 @@ jobs:
           cache-dependency-path: backend/pyproject.toml
 
       - name: Install
-        run: pip install "ruff==0.16.9" "pydantic>=2" "pydantic-settings" pytest
+        run: pip install "ruff==0.16.9" -e "backend[dev]"
 
       - name: Lint (ruff)
         run: ruff check backend scripts eval
