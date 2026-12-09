@@ -49,19 +49,24 @@
 | Консольный прототип | ✅ | `backend/app/cli/__main__.py` |
 | API демо и чата (сессии в памяти) | ✅ | `backend/app/api/v1/demo.py`, `interview.py`, `backend/app/interview/store.py`, `backend/app/main.py` |
 | Веб-интерфейс: /demo, чат, отладка, протокол | ✅ | `frontend/src/demo/`, `candidate/ChatPage.tsx`, `components/` |
-| Переходы статусов кандидата | ✅ (только таблица и проверка) | `backend/app/services/application_service.py` |
-| База данных, модели, миграции | 🧩 | `backend/app/db/`, `backend/app/models/`, `backend/migrations/` |
-| Остальное HTTP API (рекрутер, вакансии, отчёты, вход) | 🧩 | `backend/app/api/v1/auth.py`, `vacancies.py`, `applications.py`, `reports.py` |
-| Interview Engine с сохранением в БД | 🧩 | `backend/app/interview/engine.py` (будет обёрткой над `runner.py`) |
+| Предварительная оценка по критериям (D-015) | ✅ | `backend/app/interview/scoring.py`, `prompts/score_criterion.v1.md` |
+| Протокол JSON с версиями и контрольной суммой, PDF | ✅ | `backend/app/reporting/protocol.py`, `pdf.py`, `fonts/` |
+| База данных SQLite (D-016) | ✅ | `backend/app/db/__init__.py`, `backend/app/models/tables.py`; таблицы создаются при старте, миграций нет |
+| Сессии интервью в БД, трассы вызовов модели | ✅ | `backend/app/interview/store.py` |
+| Отклики, приглашения, исправления, решения, откладывание | ✅ | `backend/app/services/applications.py`, `workdays.py` |
+| Вакансии и сценарии: черновик, проверка, публикация | ✅ | `backend/app/api/v1/vacancies.py`, `services/scenario_rules.py` |
+| Вход рекрутера, доступ в пределах организации | ✅ | `backend/app/api/v1/auth.py`, `api/deps.py`, `core/security.py` |
+| Категории ошибок | ✅ | `backend/app/api/errors.py` |
+| HireOS Core (заглушка, D-017) | ✅ | `backend/app/core_client/__init__.py` |
+| Фоновые задачи: напоминания, истечение ссылок, повтор протокола | ✅ | `backend/app/jobs/scheduler.py`, `services/applications.sweep` |
+| Демо-организация и рекрутер при первом запуске | ✅ | `backend/app/services/seed.py` |
+| Кабинет рекрутера, экран согласия | ✅ | `frontend/src/recruiter/`, `candidate/ConsentScreen.tsx`, `components/ScoresTable.tsx` |
+| Приёмочные проверки ТЗ Т-01…Т-09 | ✅ | `backend/tests/unit/test_acceptance.py` |
 | Ответы на вопросы кандидата о вакансии | 🧩 | `backend/app/interview/candidate_qa.py` |
-| PDF, отчёт для рекрутера, версии | 🧩 | `backend/app/reporting/builder.py`, `pdf.py` |
-| GigaChat API | ✅ | `backend/app/llm/openai_compat.py` (провайдер `gigachat`, D-013) |
 | Маскирование ПДн | 🧩 | `backend/app/llm/pii.py` |
-| Уведомления, планировщик | 🧩 | `backend/app/notifications/`, `backend/app/jobs/` |
-| Кабинет рекрутера, экран согласия по ссылке | 🧩 | `frontend/src/recruiter/`, `candidate/ConsentScreen.tsx` |
 | Оценка качества (eval) | 🧩 | `eval/` |
 
-Рабочие промпты — `analyze_answer.v4.md` и `followup.v4.md`. Предыдущие версии оставлены для сравнения в eval; в коде не используются.
+Рабочие промпты — `analyze_answer.v4.md`, `followup.v5.md` (v5 добавляет резюме кандидата, чтобы не переспрашивать известное) и `score_criterion.v1.md`. Предыдущие версии оставлены для сравнения в eval; в коде не используются.
 
 В `followup.v4.md` есть плейсхолдер `{{mode_rules}}`: `followup.py` подставляет правила из `MODE_RULES` в зависимости от режима (D-010). В проверке знаний (`knowledge_check`) уточнение не должно называть недостающий факт — иначе это подсказка; в собеседовании тему можно назвать прямо. Код дополнительно отбрасывает уточнение, если оно длиннее 40 слов, без вопросительного знака, повторяет эталон (`output_is_safe`) — тогда кандидат видит нейтральную заготовку. Если уточнение наводящее («Упомянуто ли в ответе…», «Упомянули ли вы, что…», регулярка `_LEADING`) или в проверке знаний называет термины из недостающих пунктов, которых человек ещё не произносил (`hint_terms` в `reporting/validators.py`), модель один раз просят переписать вопрос, объяснив, что не так; не получилось — заготовка (D-012).
 
@@ -143,7 +148,7 @@ Pydantic-схема JSON-файла из `scenarios/`. Формат описан
 | `base.py` | `LLMProvider` — интерфейс с одним методом `chat(messages, json_schema=None)`. `complete_json(provider, messages, Schema, purpose=..., prompt_version=..., log=...)` — вызов с ответом строго по Pydantic-схеме: вырезает JSON из ответа, проверяет, при ошибке повторяет до 2 раз с текстом ошибки, пишет `LLMCall` в журнал. Если так и не получилось — `LLMError`. |
 | `ollama.py` | `OllamaProvider` — HTTP к Ollama на стандартной библиотеке. JSON-схема передаётся в `format`, поэтому модель физически не может вернуть другую структуру. Параметры по умолчанию из замеров: `temperature=0`, `num_ctx=4096`, `keep_alive=30m`. `warmup()` — прогрев. Модель и адрес берутся из аргументов или из `LLM_MODEL` / `OLLAMA_URL`. |
 | `openai_compat.py` | `OpenAICompatProvider` — облачные модели через OpenAI-совместимый API (Groq, OpenRouter, Gemini, GigaChat API и др., D-013). Просит `response_format: json_object`; если модель не умеет — запоминает и полагается на промпт. Ошибки 401/403/404/429 переводятся в понятные `LLMUnavailable` (ход не засчитывается), ключ из текста ошибок вырезается. Для GigaChat — OAuth по ключу авторизации, токен кэшируется на 30 минут. |
-| `registry.py` | `ModelRegistry` — локальная модель плюс облачные из `llm_keys.json` (в `.gitignore`, образец `llm_keys.example.json`). Короткая запись `"сервис/модель": "ключ"`, полная — объект с `base_url`. Файл перечитывается при изменении. Наружу (`GET /api/v1/demo/models`) — только имена. Сессия хранит `model_id` и при каждом ходе берёт модель из реестра. |
+| `registry.py` | `ModelRegistry` — локальная модель плюс облачные из `llm_keys.json` (в `.gitignore`, образец `llm_keys.example.json`). Короткая запись `"сервис/модель": "ключ"`, полная — объект с `base_url`. Файл перечитывается при изменении. Наружу (`GET /api/v1/demo/models`) — только имена. Сессия хранит `model_id` и при каждом ходе берёт из реестра цепочку `chain(model_id)` — `FallbackProvider`: при отказе модели запрос уходит следующей (D-014). |
 | `fake.py` | `FakeLLM` для тестов: отдаёт заданные ответы по очереди (строка, dict или функция от сообщений). Запросы сохраняет в `.requests`. |
 | `prompts.py` | `load_prompt(name, version)` читает `name.version.md`, `render(template, key=value)` подставляет `{{key}}`. |
 

@@ -21,3 +21,11 @@ def list_scenarios(directory: Path | None = None) -> list[Scenario]:
     return [
         load_scenario(p.stem, directory) for p in sorted((directory or DEFAULT_DIR).glob("*.json"))
     ]
+
+
+def scenario_version(scenario: Scenario) -> str:
+    """Версия сценария — короткий хэш содержимого (ПР-03): сессия фиксирует её при старте."""
+    import hashlib
+
+    raw = scenario.model_dump_json(exclude={"status"})
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]

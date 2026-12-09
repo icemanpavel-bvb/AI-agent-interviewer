@@ -175,3 +175,20 @@ def test_followup_retries_on_hint_then_falls_back():
     # в собеседовании называть тему можно, «Упомянули ли вы» — нельзя
     llm = FakeLLM([hint])
     assert make_followup(llm, q, ["ответ"], missing, reveal_topics=True) == hint["question"]
+
+
+def test_followup_uses_resume_only_in_interview():
+    q = load_scenario("ml_junior").questions[1]
+    llm = FakeLLM([{"question": "Что в проекте по отзывам вы делали сами?"}])
+    make_followup(
+        llm,
+        q,
+        ["ответ"],
+        ["что кандидат сделал лично"],
+        reveal_topics=True,
+        resume="Проект: классификация отзывов, Python",
+    )
+    assert "классификация отзывов" in llm.requests[0][1]["content"]
+    llm = FakeLLM([{"question": "Как это работает?"}])
+    make_followup(llm, q, ["ответ"], ["пункт"], reveal_topics=False, resume="секретное резюме")
+    assert "секретное резюме" not in llm.requests[0][1]["content"]

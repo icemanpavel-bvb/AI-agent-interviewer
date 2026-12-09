@@ -17,3 +17,8 @@ storage/
 T06_*.docx
 TEAM-12. БТ и User Story(1).docx
 01_PROJECT_CHARTER_Устав_и_паспорт_AI-системы.docx
+*.tsbuildinfo
+
+# Документы проекта (ТЗ, устав, выгрузки для отчёта) — только локально, репозиторий публичный
+*.docx
+/*.pdf

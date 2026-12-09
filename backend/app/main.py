@@ -12,12 +12,18 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api import errors
 from app.api.v1 import router as api_v1
 from app.core.config import ROOT, settings
-from app.jobs.scheduler import start_scheduler, stop_scheduler
+from app.core_client import LocalCore
+from app.db import Database
+from app.interview.store import SessionStore
+from app.jobs.scheduler import Sweeper
 from app.llm.base import LLMError
 from app.llm.ollama import OllamaProvider
 from app.llm.registry import ModelRegistry
+from app.services.applications import sweep
+from app.services.seed import seed
 
 log = logging.getLogger("app")
 
@@ -40,18 +46,34 @@ def _warmup(provider: OllamaProvider) -> None:
         log.warning("прогрев модели не удался: %s", e)
 
 
+def setup(app: FastAPI, db: Database) -> None:
+    """Состояние приложения: БД, хранилище сессий, заглушка Core, реестр моделей."""
+    db.create_all()
+    if settings.seed_demo_data:
+        seed(db)
+    app.state.db = db
+    app.state.store = SessionStore(db)
+    app.state.core = LocalCore()
+    if not hasattr(app.state, "registry"):
+        app.state.registry = ModelRegistry(
+            make_provider(), ROOT / settings.llm_keys_file, max_tokens=settings.llm_cloud_max_tokens
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    local = make_provider()
-    app.state.registry = ModelRegistry(
-        local, ROOT / settings.llm_keys_file, max_tokens=settings.llm_num_predict
-    )
+    setup(app, Database(settings.database_url))
     if settings.llm_warmup_on_start and settings.demo_mode:
-        threading.Thread(target=_warmup, args=(local,), daemon=True).start()
-    start_scheduler()
+        threading.Thread(target=_warmup, args=(app.state.registry.local,), daemon=True).start()
+    st = app.state
+    sweeper = Sweeper(
+        settings.sweep_interval_seconds, lambda: sweep(st.db, st.store, st.registry, st.core)
+    )
+    sweeper.start()
     yield
-    stop_scheduler()
+    sweeper.stop()
 
 
-app = FastAPI(title="AI Interviewer", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="HireOS AI Interviewer", version="0.3.0", lifespan=lifespan)
+errors.install(app)
 app.include_router(api_v1, prefix="/api/v1")

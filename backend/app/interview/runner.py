@@ -22,11 +22,25 @@ from app.interview.followup import make_followup
 from app.interview.guardrails import MAX_INPUT_CHARS, clean_input
 from app.interview.policy import NextStep, PolicyInput, decide
 from app.interview.question_plan import plan_questions
-from app.llm.base import LLMCall, LLMProvider
+from app.interview.scoring import CriterionScore, score_criteria
+from app.llm.base import LLMCall, LLMProvider, LLMUnavailable
+from app.scenarios import scenario_version
 from app.schemas.scenario import Question, Scenario
 
 MAX_OFF_TOPIC = 2  # после стольких ответов не по теме переходим к следующему вопросу
 MAX_CLARIFY = 2  # пояснений вопроса (не тратят лимит уточнений); дальше — просим ответить как есть
+
+# ФТ-03: до начала интервью — обработка данных, участие ИИ, предварительный характер оценки.
+CONSENT_TEXT = (
+    "Перед началом интервью:\n"
+    "• Интервью проводит ИИ-ассистент, а не человек.\n"
+    "• Ваши ответы сохраняются и передаются рекрутеру вместе с резюме и сведениями о вакансии. "
+    "Данные хранятся на территории РФ и обрабатываются только для рассмотрения вашего отклика.\n"
+    "• ИИ-ассистент выставляет предварительную оценку по критериям вакансии. Она не является "
+    "решением: её проверяет рекрутер, и решение о следующем этапе принимает только он.\n"
+    "• Интервью можно прервать и продолжить позже по той же ссылке, пока она действует.\n\n"
+    "Вы согласны на обработку данных и прохождение интервью с ИИ-ассистентом?"
+)
 
 
 def plural_questions(n: int) -> str:
@@ -99,6 +113,19 @@ class InterviewRunner:
         self.stopped = False
         self.started_at = datetime.now(UTC).isoformat(timespec="seconds")
         self.finished_at: str | None = None
+        # ПР-03: версия сценария фиксируется при старте; правки сценария начатую сессию не меняют.
+        self.scenario_version = scenario_version(scenario)
+        # ФТ-03: согласие до начала интервью (для проверки знаний не требуется).
+        self.consent_required = scenario.kind == "job_interview"
+        self.consent: str | None = None  # accepted | declined
+        self.consent_at: str | None = None
+        self.declined = False
+        # ФТ-04/ФТ-05: оценка и протокол формируются после интервью.
+        self.scores: list[CriterionScore] | None = None
+        self.protocol_status = "pending"  # pending | ready | failed
+        self.protocol_error = ""
+        # НФТ-04: связь вызовов модели с откликом и сессией; заполняет API.
+        self.trace_context: dict = {}
 
     # ---------- сохранение (демо-сессии на диске) ----------
 
@@ -113,6 +140,50 @@ class InterviewRunner:
     def current(self) -> QuestionState:
         return self.states[self.index]
 
+    @property
+    def awaiting_consent(self) -> bool:
+        return self.consent_required and self.consent is None and not self.finished
+
+    def accept_consent(self) -> Reply:
+        """Кандидат согласился: фиксируем время и начинаем интервью."""
+        if self.consent != "accepted":
+            self.consent = "accepted"
+            self.consent_at = datetime.now(UTC).isoformat(timespec="seconds")
+            self._say("consent", "Согласие получено")
+            return self.start()
+        return self._reply("Интервью уже идёт.", record=False)
+
+    def decline_consent(self) -> Reply:
+        """Явный отказ: сессия закрывается, интервью не начинается (ФТ-03)."""
+        self.consent = "declined"
+        self.consent_at = datetime.now(UTC).isoformat(timespec="seconds")
+        self.declined = True
+        self.finished = True
+        self.finished_at = self.consent_at
+        self.protocol_status = "ready"
+        text = (
+            "Вы отказались от прохождения интервью. Сессия закрыта, данные интервью не собирались."
+        )
+        self._say("closing", text)
+        return Reply(text, True, 0, len(self.plan))
+
+    def finalize(self) -> bool:
+        """Оценка по критериям после интервью. False — модель недоступна, протокол не готов (Т-03)."""
+        if not self.finished or self.protocol_status == "ready":
+            return self.protocol_status == "ready"
+        try:
+            self.scores = score_criteria(
+                self.provider, self.scenario, self.states, log=self.llm_log
+            )
+        except LLMUnavailable as e:
+            self.protocol_status = "failed"
+            self.protocol_error = "Модель недоступна — протокол будет сформирован повторно"
+            self.protocol_error_detail = str(e)[:300]
+            return False
+        self.protocol_status = "ready"
+        self.protocol_error = ""
+        return True
+
     def start(self) -> Reply:
         if self.scenario.kind == "knowledge_check":
             greeting = (
@@ -122,7 +193,7 @@ class InterviewRunner:
             )
         else:
             greeting = (
-                f"Здравствуйте! Я AI-ассистент первичного интервью на вакансию «{self.scenario.title}». "
+                f"Здравствуйте! Я ИИ-ассистент первичного интервью на вакансию «{self.scenario.title}». "
                 f"Задам {plural_questions(len(self.plan))}, иногда — уточняющие. Решение о следующем этапе "
                 "принимает рекрутер, я только помогаю собрать информацию."
             )
@@ -132,6 +203,8 @@ class InterviewRunner:
     def handle(self, text: str) -> Reply:
         if self.finished:
             raise RuntimeError("сессия уже завершена")
+        if self.awaiting_consent:
+            raise RuntimeError("интервью не начато: нет согласия кандидата")
         state = self.current
         cleaned, flags = clean_input(text)
         if "empty" in flags:
@@ -177,6 +250,7 @@ class InterviewRunner:
                 missing,
                 reveal_topics=self.scenario.kind == "job_interview",
                 log=self.llm_log,
+                resume=getattr(self, "candidate_context", {}).get("resume", ""),
             )
             self._say("clarify", text, state.question.id)
             return self._reply(text, record=False)
@@ -228,6 +302,7 @@ class InterviewRunner:
                 missing,
                 reveal_topics=self.scenario.kind == "job_interview",
                 log=self.llm_log,
+                resume=getattr(self, "candidate_context", {}).get("resume", ""),
             )
             state.followups += 1
             self._say("followup", text, state.question.id)

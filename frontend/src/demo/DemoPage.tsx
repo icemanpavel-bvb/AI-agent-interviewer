@@ -76,7 +76,8 @@ export default function DemoPage() {
       {current && !current.local && (
         <div className="banner banner-warn">
           Ответы будут отправляться во внешний сервис ({current.provider}). Не вводите личные данные — только
-          учебные ответы.{current.note && ` Внимание: ${current.note}.`}
+          учебные ответы. Если модель не ответит, проверка сама перейдёт к следующей из списка, последней — к
+          локальной.{current.note && ` Внимание: ${current.note}.`}
         </div>
       )}
 

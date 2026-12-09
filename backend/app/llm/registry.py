@@ -57,7 +57,7 @@ class ModelInfo:
 
 
 class ModelRegistry:
-    def __init__(self, local: LLMProvider, keys_file: Path, *, max_tokens: int = 600) -> None:
+    def __init__(self, local: LLMProvider, keys_file: Path, *, max_tokens: int = 4000) -> None:
         self.local = local
         self.keys_file = keys_file
         self.max_tokens = max_tokens
@@ -110,6 +110,17 @@ class ModelRegistry:
             )
             self._providers[model_id] = provider
             return provider
+
+    def chain(self, model_id: str | None) -> FallbackProvider:
+        """Выбранная модель и запасные за ней (D-014)."""
+        first = model_id or LOCAL_ID
+        chain = [(first, self.get(first))]
+        if first != LOCAL_ID:
+            for name in self._specs:
+                if name != first:
+                    chain.append((name, self.get(name)))
+            chain.append((LOCAL_ID, self.local))
+        return FallbackProvider(chain)
 
     def has(self, model_id: str | None) -> bool:
         return not model_id or model_id == LOCAL_ID or model_id in {m.id for m in self.list()}
@@ -169,3 +180,56 @@ def _spec(name: str, value: str | dict) -> dict:
     if not key or "..." in key or key.startswith("<"):
         raise ValueError("ключ не заполнен")
     return spec
+
+
+class FallbackProvider:
+    """Цепочка моделей (D-014): если текущая не ответила (лимит, перегрузка, неверный ключ,
+    нет связи — LLMUnavailable), запрос уходит следующей по списку.
+
+    Порядок: выбранная модель → остальные облачные в порядке llm_keys.json → локальная.
+    Если выбрана локальная, цепочка из неё одной: без согласия ответы в облако не уходят.
+    Ошибки формата JSON сюда не относятся — их повторяет complete_json на той же модели.
+    """
+
+    def __init__(self, chain: list[tuple[str, LLMProvider]]) -> None:
+        self.chain = chain
+        self.index = 0
+        self.switches: list[tuple[str, str, str]] = []  # (с какой, на какую, причина)
+
+    @property
+    def current_id(self) -> str:
+        return self.chain[self.index][0]
+
+    @property
+    def model(self) -> str:
+        return getattr(self.chain[self.index][1], "model", "?")
+
+    def advance(self, reason: str) -> bool:
+        """Перейти к следующей модели (например, текущая трижды вернула битый JSON)."""
+        if self.index + 1 >= len(self.chain):
+            return False
+        self.index += 1
+        self.switches.append((self.chain[self.index - 1][0], self.current_id, reason))
+        log.warning(
+            "модель %s: %s, переключаемся на %s",
+            self.chain[self.index - 1][0],
+            reason,
+            self.current_id,
+        )
+        return True
+
+    def chat(self, messages, *, json_schema=None, options=None):
+        errors: list[str] = []
+        while True:
+            model_id, provider = self.chain[self.index]
+            try:
+                return provider.chat(messages, json_schema=json_schema, options=options)
+            except LLMUnavailable as e:
+                errors.append(f"{model_id}: {str(e)[:160]}")
+                if self.index + 1 >= len(self.chain):
+                    raise LLMUnavailable(
+                        "Ни одна модель из списка не ответила. " + " | ".join(errors)
+                    ) from e
+                self.index += 1
+                self.switches.append((model_id, self.current_id, str(e)[:160]))
+                log.warning("модель %s не ответила, переключаемся на %s", model_id, self.current_id)

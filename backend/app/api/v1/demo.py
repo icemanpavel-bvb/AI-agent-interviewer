@@ -1,6 +1,7 @@
 """Демо-режим для тестов и защиты: список сценариев и запуск сессии без рекрутера (D-005).
 
-Работает только при DEMO_MODE=true. Сессии хранятся в памяти (app/interview/store.py).
+Работает только при DEMO_MODE=true. Сессии хранятся в той же БД, что и рабочие, с пометкой demo
+и живут 6 часов с последней активности. Собеседование и здесь начинается с согласия (ФТ-03).
 """
 
 import random
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.api.deps import RegistryDep, StoreDep, require_demo
 from app.api.v1.interview import session_out
 from app.interview.runner import InterviewRunner
+from app.interview.store import DEMO_TTL
 from app.llm.base import LLMUnavailable
 from app.scenarios import list_scenarios, load_scenario
 from app.schemas.interview import (
@@ -99,5 +101,7 @@ def start(
         runner = InterviewRunner(scenario, provider, rng=rng, topic=body.topic, model_id=model_id)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    runner.start()
-    return session_out(sessions.create(runner))
+    runner.trace_context = {"demo": True}
+    if not runner.consent_required:
+        runner.start()
+    return session_out(sessions.create(runner, ttl=DEMO_TTL, demo=True, model_id=model_id))

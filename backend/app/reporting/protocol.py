@@ -1,12 +1,17 @@
-"""Протокол сессии из проверенных результатов анализа (без LLM).
+"""Протокол сессии (ТЗ v3: ФТ-05, ФТ-06; D-015).
 
-Для каждого вопроса — пункты со статусами и цитатами; для каждого критерия (темы) — сводка.
-Баллов нет: статус означает наличие информации в ответах, а не оценку человека.
-Критерии с requires_practice всегда unknown: рассказ в чате не заменяет практику.
+Для каждого вопроса — пункты со статусами и цитатами; для каждого критерия — сводка по пунктам
+и предварительный балл модели с обоснованием (если у критерия есть шкала). Исправления рекрутера
+накладываются поверх баллов модели и хранятся историей; ответы кандидата не меняются никогда.
+
+Версия протокола = 1 + число исправлений; content_hash — SHA-256 содержимого. JSON и PDF
+строятся из одного и того же словаря и несут одну версию и хэш, поэтому не расходятся.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import asdict
 
 from app.interview.runner import InterviewRunner
@@ -26,7 +31,44 @@ LABELS = {
 }
 
 
-def build_protocol(runner: InterviewRunner) -> dict:
+SCORE_STATUS_LABELS = {
+    "scored": "балл выставлен",
+    "insufficient_data": "недостаточно данных",
+    "needs_review": "нужна проверка рекрутером",
+    "requires_practice": "нужна практическая проверка",
+    "not_scored": "без балла",
+    "corrected": "исправлено рекрутером",
+}
+
+
+def apply_corrections(scores: list[dict], corrections: list[dict]) -> list[dict]:
+    """Итоговые баллы: последнее исправление рекрутера по критерию заменяет балл модели."""
+    by_id = {s["id"]: dict(s) for s in scores}
+    for c in corrections:
+        s = by_id.get(c["criterion_id"])
+        if s is None:
+            continue
+        s["score"] = c["new_score"]
+        s["justification"] = c["new_justification"]
+        s["status"] = "corrected"
+        s["status_label"] = SCORE_STATUS_LABELS["corrected"]
+    return [by_id[s["id"]] for s in scores]
+
+
+def content_hash(protocol: dict) -> str:
+    body = {k: v for k, v in protocol.items() if k not in ("content_hash", "generated_at")}
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_protocol(
+    runner: InterviewRunner,
+    *,
+    corrections: list[dict] | None = None,
+    context: dict | None = None,
+    generated_at: str | None = None,
+) -> dict:
+    corrections = corrections or []
     sc = runner.scenario
     questions = []
     for i, st in enumerate(runner.states):
@@ -81,9 +123,29 @@ def build_protocol(runner: InterviewRunner) -> dict:
             }
         )
 
+    model_scores = [
+        {**asdict(s), "status_label": SCORE_STATUS_LABELS.get(s.status, s.status)}
+        for s in (getattr(runner, "scores", None) or [])
+    ]
     calls = runner.llm_log
-    return {
-        "scenario": {"id": sc.id, "title": sc.title, "kind": sc.kind, "level": sc.level},
+    protocol = {
+        "protocol_version": 1 + len(corrections),
+        "status": getattr(runner, "protocol_status", "ready"),
+        "scenario": {
+            "id": sc.id,
+            "title": sc.title,
+            "kind": sc.kind,
+            "level": sc.level,
+            "version": getattr(runner, "scenario_version", ""),
+        },
+        "context": context or getattr(runner, "trace_context", {}),
+        "consent": {
+            "status": getattr(runner, "consent", None),
+            "at": getattr(runner, "consent_at", None),
+        },
+        "scores": apply_corrections(model_scores, corrections),
+        "model_scores": model_scores,
+        "corrections": corrections,
         "started_at": runner.started_at,
         "finished_at": runner.finished_at,
         "stopped_early": runner.stopped,
@@ -99,3 +161,6 @@ def build_protocol(runner: InterviewRunner) -> dict:
             "log": [asdict(c) for c in calls],
         },
     }
+    protocol["content_hash"] = content_hash(protocol)
+    protocol["generated_at"] = generated_at or runner.finished_at
+    return protocol

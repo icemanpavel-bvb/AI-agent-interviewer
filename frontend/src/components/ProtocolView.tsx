@@ -3,8 +3,9 @@ import { Link } from "react-router-dom";
 
 import { ENDED_BY_LABEL, PROBE_MARK } from "../labels";
 import type { Protocol } from "../types";
+import ScoresTable from "./ScoresTable";
 
-export default function ProtocolView({ protocol }: { protocol: Protocol }) {
+export default function ProtocolView({ protocol, embedded = false }: { protocol: Protocol; embedded?: boolean }) {
   const isKnowledge = protocol.scenario.kind === "knowledge_check";
 
   function download() {
@@ -17,15 +18,22 @@ export default function ProtocolView({ protocol }: { protocol: Protocol }) {
   }
 
   return (
-    <section className="protocol">
-      <h2>Протокол</h2>
-      <p className="muted">
+    <section className={embedded ? "" : "protocol"}>
+      {!embedded && <h2>Протокол</h2>}
+      {!embedded && <p className="muted">
         {isKnowledge
           ? "Итог по темам: раскрыта ли тема в ваших ответах. Это не оценка, а подсказка, что повторить."
-          : "Наличие информации по критериям вакансии, с цитатами. Баллов нет — решение принимает рекрутер."}
-      </p>
+          : "Предварительная оценка ИИ по критериям вакансии с обоснованиями и цитатами. Её проверяет рекрутер; решение принимает только он."}
+      </p>}
 
-      <h3>{isKnowledge ? "Темы" : "Критерии"}</h3>
+      {!embedded && protocol.scores && protocol.scores.some((s) => s.scale.length > 0) && (
+        <>
+          <h3>Предварительная оценка</h3>
+          <ScoresTable scores={protocol.scores} />
+        </>
+      )}
+
+      <h3>{isKnowledge ? "Темы" : "Пункты ответов по критериям"}</h3>
       <ul className="criteria">
         {protocol.criteria.map((c) => (
           <li key={c.id} className={`crit crit-${c.status}`}>
@@ -75,10 +83,12 @@ export default function ProtocolView({ protocol }: { protocol: Protocol }) {
         {(protocol.llm.avg_latency_ms / 1000).toFixed(1)} с, максимум{" "}
         {(protocol.llm.max_latency_ms / 1000).toFixed(1)} с, невалидный JSON — {protocol.llm.invalid_json}
       </p>
-      <div className="protocol-actions">
-        <button className="btn" onClick={download}>Скачать JSON</button>
-        <Link className="btn btn-primary" to="/demo">Новая сессия</Link>
-      </div>
+      {!embedded && (
+        <div className="protocol-actions">
+          <button className="btn" onClick={download}>Скачать JSON</button>
+          <Link className="btn btn-primary" to="/demo">Новая сессия</Link>
+        </div>
+      )}
     </section>
   );
 }

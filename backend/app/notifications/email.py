@@ -1,1 +1,0 @@
-"""Канал SMTP (aiosmtplib)."""

@@ -43,7 +43,7 @@ def test_followup_then_next_question():
             analysis(covered=["p1", "p2", "p3", "p4", "p5"]),  # после уточнения — полный
         ],
     )
-    assert "Вопрос 1 из 8" in r.start().text
+    assert "Вопрос 1 из 8" in r.accept_consent().text
     reply = r.handle("Учусь в магистратуре, был на стажировке")
     assert reply.text == FOLLOWUP["question"] and r.index == 0
     reply = r.handle("Есть два пет-проекта, готов на 30 часов, выйду через неделю")
@@ -55,7 +55,7 @@ def test_followup_then_next_question():
 def test_followup_limit_is_respected():
     # Q00 в ml_junior: max_followups = 1 → после одного уточнения идём дальше
     r, _ = runner_for("ml_junior", [analysis(partial=["p1"]), FOLLOWUP, analysis(partial=["p1"])])
-    r.start()
+    r.accept_consent()
     r.handle("что-то")
     r.handle("ещё что-то")
     assert r.index == 1 and r.states[0].ended_by == "followup_limit"
@@ -63,7 +63,7 @@ def test_followup_limit_is_respected():
 
 def test_dont_know_moves_on_and_stop_finishes():
     r, _ = runner_for("student_course", [analysis(intent="dont_know"), analysis(intent="stop")])
-    r.start()
+    r.accept_consent()
     r.handle("не знаю")
     assert r.index == 1 and r.states[0].ended_by == "dont_know"
     reply = r.handle("давайте закончим")
@@ -72,7 +72,7 @@ def test_dont_know_moves_on_and_stop_finishes():
 
 def test_off_topic_twice_moves_on_without_answer():
     r, _ = runner_for("ml_junior", [analysis(intent="off_topic"), analysis(intent="question")])
-    r.start()
+    r.accept_consent()
     assert "вернёмся" in r.handle("какая погода?").text.lower()
     r.handle("а какая зарплата?")
     assert r.index == 1 and r.states[0].answers == [] and r.states[0].ended_by == "off_topic"
@@ -83,7 +83,7 @@ def test_full_session_protocol():
     covered_all = {q.id: [p.id for p in q.probes] for q in sc.questions}
     responses = [analysis(covered=covered_all[q.id]) for q in sc.ordered_questions()]
     r = InterviewRunner(sc, FakeLLM(responses))
-    r.start()
+    r.accept_consent()
     for _ in sc.questions:
         reply = r.handle("Подробный ответ на вопрос с примерами")
     assert reply.finished
@@ -99,7 +99,7 @@ def test_knowledge_check_uses_session_plan():
     sc = load_scenario("student_course")
     r = InterviewRunner(sc, FakeLLM(default=analysis(intent="dont_know")))
     assert len(r.plan) == sc.session.size
-    r.start()
+    r.accept_consent()
     while not r.finished:
         r.handle("не знаю")
     protocol = build_protocol(r)
@@ -126,7 +126,7 @@ def test_clarify_explains_without_spending_followups():
             analysis(covered=["p1"]),
         ],
     )
-    r.start()
+    r.accept_consent()
     reply = r.handle("а что именно надо рассказать?")
     assert reply.text == "Расскажите про учёбу и проекты?"
     st = r.states[0]
@@ -136,7 +136,7 @@ def test_clarify_explains_without_spending_followups():
 
 def test_too_long_answer_gets_notice():
     r, _ = runner_for("ml_junior", [analysis(covered=["p1", "p2", "p3", "p4", "p5"])])
-    r.start()
+    r.accept_consent()
     reply = r.handle("слово " * 700)
     assert reply.text.startswith("Ответ длиннее 3000 символов")
     assert any(t.kind == "notice" for t in r.transcript)
@@ -146,6 +146,6 @@ def test_runner_pickles_without_provider():
     import pickle
 
     r, _ = runner_for("ml_junior", [])
-    r.start()
+    r.accept_consent()
     restored = pickle.loads(pickle.dumps(r))
     assert restored.provider is None and restored.transcript[-1].kind == "base_question"

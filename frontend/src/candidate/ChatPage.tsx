@@ -1,9 +1,10 @@
-// Чат интервью /i/:token: история, ввод ответа, прогресс, отладка, протокол в конце.
+// Чат интервью /i/:token: согласие, история, ввод ответа, прогресс; отладка и протокол — только в демо.
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 
-import { api, ApiError } from "../api/client";
+import { api, ApiError, newId } from "../api/client";
 import DebugPanel from "../components/DebugPanel";
+import ConsentScreen from "./ConsentScreen";
 import ProtocolView from "../components/ProtocolView";
 import { MAX_ANSWER_CHARS, type Message, type Protocol, type Session } from "../types";
 
@@ -16,18 +17,26 @@ export default function ChatPage() {
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
+  const [expired, setExpired] = useState(false);
+  // НФТ-02: у ответа свой id; повторная отправка того же ответа не создаёт дубль.
+  const requestId = useRef<{ text: string; id: string } | null>(null);
   const [debug, setDebug] = useState(() => localStorage.getItem("debug") === "1");
   const endRef = useRef<HTMLDivElement>(null);
   const protocolRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    api.session(token).then(setSession).catch((e: ApiError) => setFatal(e.message));
+    api.session(token).then(setSession).catch((e: ApiError) => {
+      setExpired(e.status === 410);
+      setFatal(e.message);
+    });
   }, [token]);
 
   useEffect(() => {
-    if (session?.finished && !protocol) api.protocol(token).then(setProtocol).catch(() => {});
-  }, [session?.finished, protocol, token]);
+    if (!session?.demo || !session.finished || session.declined || protocol) return;
+    const load = () => api.protocol(token).then(setProtocol).catch(() => {});
+    void load();
+  }, [session?.finished, session?.demo, session?.declined, protocol, token]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -58,16 +67,20 @@ export default function ChatPage() {
     const value = text.trim();
     if (!value || pending !== null || !session || session.finished) return;
     if (value.length > MAX_ANSWER_CHARS) return;
+    if (requestId.current?.text !== value) requestId.current = { text: value, id: newId() };
     setPending(value);
     setText("");
     setError(null);
     try {
-      setSession(await api.send(token, value));
+      setSession(await api.send(token, value, requestId.current.id));
+      requestId.current = null;
     } catch (e) {
       const err = e as ApiError;
       setText(value); // ответ не засчитан — возвращаем его в поле ввода
-      if (err.status === 404) setFatal(err.message);
-      else setError(err.message);
+      if (err.status === 404 || err.status === 410) {
+        setExpired(err.status === 410);
+        setFatal(err.message);
+      } else setError(err.message);
     } finally {
       setPending(null);
       inputRef.current?.focus();
@@ -76,7 +89,7 @@ export default function ChatPage() {
 
   async function stop() {
     if (!session || session.finished) return;
-    if (!window.confirm("Завершить сессию досрочно? Протокол будет по тем ответам, что уже есть.")) return;
+    if (!window.confirm("Завершить интервью досрочно? Рекрутер получит ответы, которые уже есть.")) return;
     try {
       setSession(await api.stop(token));
     } catch (e) {
@@ -94,12 +107,28 @@ export default function ChatPage() {
   if (fatal) {
     return (
       <div className="page narrow">
-        <div className="banner banner-error">{fatal}</div>
-        <Link to="/demo" className="btn btn-primary">Начать заново</Link>
+        <p className="eyebrow">{expired ? "Ссылка недействительна" : "Ошибка"}</p>
+        <div className={`banner ${expired ? "banner-warn" : "banner-error"}`}>{fatal}</div>
+        {!expired && <Link to="/demo" className="btn">На демо-страницу</Link>}
       </div>
     );
   }
-  if (!session) return <div className="page narrow muted">Загружаю сессию…</div>;
+  if (!session) return <div className="page narrow muted">Загружаю интервью…</div>;
+  if (session.awaiting_consent) {
+    return (
+      <ConsentScreen
+        title={session.scenario.title}
+        text={session.consent_text}
+        onAnswer={async (accept) => {
+          try {
+            setSession(await api.consent(token, accept));
+          } catch (e) {
+            setFatal((e as ApiError).message);
+          }
+        }}
+      />
+    );
+  }
 
   const tooLong = text.trim().length > MAX_ANSWER_CHARS;
   const progress = session.finished
@@ -107,22 +136,24 @@ export default function ChatPage() {
     : Math.round(((session.question_number - 1) / session.total_questions) * 100);
 
   return (
-    <div className={`chat-layout ${debug ? "with-debug" : ""}`}>
+    <div className={`chat-layout ${debug && session.demo ? "with-debug" : ""}`}>
       <div className="chat">
         <header className="chat-head">
-          <Link to="/demo" className="back" title="К выбору сценария">←</Link>
+          {session.demo && <Link to="/demo" className="back" title="К выбору сценария">←</Link>}
           <div className="chat-title">
             <strong>{session.scenario.title}</strong>
             <span className="muted">
               {session.finished
                 ? session.stopped ? "Сессия прервана" : "Сессия завершена"
                 : `Вопрос ${session.question_number} из ${session.total_questions}`}
-              {session.model && ` · ${session.model_local ? "локальная модель" : session.model}`}
+              {session.demo && session.model && ` · ${session.model_local ? "локальная модель" : session.model}`}
             </span>
           </div>
-          <button className={`btn btn-small ${debug ? "btn-on" : ""}`} onClick={toggleDebug}>
-            Отладка
-          </button>
+          {session.demo && (
+            <button className={`btn btn-small ${debug ? "btn-on" : ""}`} onClick={toggleDebug}>
+              Отладка
+            </button>
+          )}
           {!session.finished && (
             <button className="btn btn-small" onClick={stop}>Завершить</button>
           )}
@@ -148,7 +179,12 @@ export default function ChatPage() {
               <ProtocolView protocol={protocol} />
             </div>
           )}
-          {session.finished && !protocol && <p className="muted center">Собираю протокол…</p>}
+          {session.finished && session.demo && !protocol && !session.declined && (
+            <p className="muted center">Собираю протокол…</p>
+          )}
+          {session.finished && !session.demo && !session.declined && (
+            <p className="muted center">Ответы сохранены и переданы рекрутеру. Окно можно закрыть.</p>
+          )}
           <div ref={endRef} />
         </main>
 
@@ -184,13 +220,14 @@ export default function ChatPage() {
           </footer>
         )}
       </div>
-      {debug && <DebugPanel debug={session.debug} />}
+      {debug && session.demo && <DebugPanel debug={session.debug} />}
     </div>
   );
 }
 
 function Bubble({ m, total }: { m: Message; total: number }) {
   if (m.role === "candidate") return <div className="bubble bubble-me">{m.text}</div>;
+  if (m.kind === "consent") return null;
   const label =
     m.kind === "base_question" && m.question_number
       ? `Вопрос ${m.question_number} из ${total}`

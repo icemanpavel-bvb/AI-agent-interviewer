@@ -41,7 +41,7 @@ class ScenarioBrief(BaseModel):
 
 class MessageOut(BaseModel):
     role: str  # assistant | candidate
-    kind: str  # greeting | base_question | followup | answer | redirect | closing
+    kind: str  # consent | greeting | base_question | followup | clarify | answer | redirect | notice | closing
     text: str
     question_id: str | None = None
     question_number: int | None = None
@@ -89,10 +89,18 @@ class SessionOut(BaseModel):
     stopped: bool
     messages: list[MessageOut]
     debug: DebugOut | None = None
+    demo: bool = False
+    awaiting_consent: bool = False
+    consent_text: str = ""
+    declined: bool = False
+    expires_at: str | None = None
+    protocol_status: str = "ready"
 
 
 class SendIn(BaseModel):
     text: str = Field(max_length=3000)  # = MAX_INPUT_CHARS в guardrails и лимит поля ввода
+    # НФТ-02: клиент присваивает ответу идентификатор; повтор с тем же id не создаёт дубликат.
+    request_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class ModelOut(BaseModel):

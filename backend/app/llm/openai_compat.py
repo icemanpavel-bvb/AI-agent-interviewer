@@ -28,6 +28,10 @@ import uuid
 from app.llm.base import ChatResult, LLMUnavailable
 
 GIGACHAT_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+# Повторы при 429 (лимит, часто временная перегрузка у бесплатных моделей): пауза в секундах
+# перед каждой следующей попыткой; Retry-After от сервиса учитывается, но не дольше MAX_WAIT.
+RATE_LIMIT_BACKOFF = (2.0,)  # одна короткая пауза: дальше выручает следующая модель (D-014)
+MAX_WAIT = 15.0
 
 
 class OpenAICompatProvider:
@@ -39,7 +43,7 @@ class OpenAICompatProvider:
         *,
         provider: str = "openai",
         temperature: float = 0.0,
-        max_tokens: int = 600,
+        max_tokens: int = 4000,
         timeout: float = 60.0,
         json_mode: bool = True,
         ca_file: str | None = None,
@@ -53,6 +57,7 @@ class OpenAICompatProvider:
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.json_mode = json_mode
+        self.reasoning = True
         self.gigachat_scope = gigachat_scope
         self._ssl = ssl.create_default_context(cafile=ca_file) if ca_file else None
         self._token: str | None = None
@@ -80,15 +85,26 @@ class OpenAICompatProvider:
         }
         if json_schema is not None and self.json_mode:
             body["response_format"] = {"type": "json_object"}
-        try:
-            data = self._post("/chat/completions", body)
-        except _BadRequest as e:
-            if "response_format" in body and "response_format" in e.detail.lower():
-                self.json_mode = False  # модель не умеет json_object — дальше без него
-                body.pop("response_format")
-                data = self._post("/chat/completions", body)
-            else:
-                raise LLMUnavailable(f"{self._name}: запрос отклонён (400): {e.detail}") from None
+        if self.provider == "openrouter" and self.reasoning:
+            # Модели с «размышлением» (Nemotron и др.): думать коротко и не присылать рассуждения —
+            # нам нужен только JSON. Модели без рассуждений этот параметр игнорируют.
+            body["reasoning"] = {"effort": "low", "exclude": True}
+        while True:  # необязательные параметры, которые сервис не принял, убираем по одному
+            try:
+                data = self._post_with_retry(body)
+                break
+            except _BadRequest as e:
+                detail = e.detail.lower()
+                if "response_format" in body and "response_format" in detail:
+                    self.json_mode = False  # модель не умеет json_object — дальше без него
+                    body.pop("response_format")
+                elif "reasoning" in body and "reasoning" in detail:
+                    self.reasoning = False
+                    body.pop("reasoning")
+                else:
+                    raise LLMUnavailable(
+                        f"{self._name}: запрос отклонён (400): {e.detail}"
+                    ) from None
         choices = data.get("choices") or [{}]
         usage = data.get("usage") or {}
         return ChatResult(
@@ -101,7 +117,7 @@ class OpenAICompatProvider:
         """Проверка ключа без генерации: GET /models."""
         try:
             self._request("GET", "/models", None, timeout=10)
-        except _BadRequest as e:
+        except (_BadRequest, _RateLimited) as e:
             return False, f"{self._name}: {e.detail}"
         except LLMUnavailable as e:
             return False, str(e)
@@ -113,8 +129,16 @@ class OpenAICompatProvider:
     def _name(self) -> str:
         return f"{self.provider} ({self.model})"
 
-    def _post(self, path: str, body: dict) -> dict:
-        return self._request("POST", path, body)
+    def _post_with_retry(self, body: dict) -> dict:
+        """POST /chat/completions; при 429 ждём и повторяем (D-013)."""
+        for wait in (*RATE_LIMIT_BACKOFF, None):
+            try:
+                return self._request("POST", "/chat/completions", body)
+            except _RateLimited as e:
+                if wait is None:
+                    raise LLMUnavailable(self._explain(429, e.detail)) from None
+                time.sleep(min(e.retry_after or wait, MAX_WAIT))
+        raise AssertionError("недостижимо")
 
     def _request(self, method: str, path: str, body: dict | None, timeout: float | None = None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -137,6 +161,8 @@ class OpenAICompatProvider:
             detail = self._hide(e.read().decode("utf-8", "replace")[:300])
             if e.code == 400:
                 raise _BadRequest(detail) from None
+            if e.code == 429:
+                raise _RateLimited(detail, _retry_after(e.headers.get("Retry-After"))) from None
             if e.code == 401 and self.provider == "gigachat":
                 self._token = None  # токен истёк раньше срока — получим новый при следующем ходе
             raise LLMUnavailable(self._explain(e.code, detail)) from None
@@ -155,7 +181,10 @@ class OpenAICompatProvider:
         elif code == 404:
             hint = "модель не найдена — проверьте её имя в llm_keys.json"
         elif code == 429:
-            hint = "лимит бесплатного тарифа исчерпан — подождите минуту или выберите другую модель"
+            hint = (
+                "модель перегружена или исчерпан лимит бесплатного тарифа — "
+                "отправьте ответ ещё раз через минуту или выберите другую модель"
+            )
         else:
             hint = "сервис временно недоступен"
         return f"{self._name}: {hint} (HTTP {code}). {detail}".strip()
@@ -200,6 +229,20 @@ class OpenAICompatProvider:
         if expires > 1e12:  # миллисекунды
             expires /= 1000
         return data["access_token"], expires or time.time() + 1500
+
+
+def _retry_after(value: str | None) -> float | None:
+    try:
+        return float(value) if value else None
+    except ValueError:
+        return None  # бывает дата вместо секунд — тогда своя пауза
+
+
+class _RateLimited(Exception):
+    def __init__(self, detail: str, retry_after: float | None) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.retry_after = retry_after
 
 
 class _BadRequest(Exception):

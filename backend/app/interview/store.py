@@ -1,131 +1,163 @@
-"""Хранилище демо-сессий: в памяти процесса и копия на диске (D-008, D-009).
+"""Хранилище сессий интервью в БД (D-016; раньше — файлы storage/demo_sessions, D-008/D-009).
 
-Копия в storage/demo_sessions/ нужна, чтобы перезапуск сервера (в том числе
-`uvicorn --reload` при правке кода) не обрывал начатые сессии. Сессия удаляется
-через ttl после последней активности. На этапе 2 хранилище заменится PostgreSQL:
-интерфейс (create / get / save) останется тем же.
+Состояние диалога — pickle InterviewRunner без провайдера модели (его подставляет API при
+загрузке). Сохраняется после каждого хода, поэтому прерванное интервью продолжается с того же
+места (ФТ-03, НФТ-02). Вместе с состоянием сохраняются новые записи трассировки (НФТ-04).
 
-Файлы — pickle состояния InterviewRunner без модели (её подставляет API при загрузке).
-Их пишет и читает только этот сервер; папка storage/ в .gitignore.
+Токен из ссылки в БД не хранится — только его SHA-256.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import pickle
 import re
-import secrets
 import threading
-import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
+from app.core.security import hash_token, new_token
+from app.db import Database
 from app.interview.runner import InterviewRunner
+from app.models import InterviewSession, LLMTrace
 
 log = logging.getLogger("app.store")
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
-DEFAULT_DIR = Path(__file__).resolve().parents[3] / "storage" / "demo_sessions"
+DEMO_TTL = timedelta(hours=6)
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)  # SQLite возвращает время без пояса
 
 
 @dataclass
 class SessionEntry:
-    token: str
+    id: int
     runner: InterviewRunner
-    updated_at: float = field(default_factory=time.time)
-    # Один ход за раз: второй запрос, пока модель думает над первым, получит 409.
+    application_id: int | None
+    demo: bool
+    model_id: str
+    expires_at: datetime
+    closed: bool
+    token: str = ""  # известен только при создании (дальше — только хэш)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def expired(self) -> bool:
+        """Ссылка истекла (ФТ-02): завершённое интервью остаётся доступным для просмотра."""
+        return not self.runner.finished and utcnow() > _aware(self.expires_at)
 
 
 class SessionStore:
-    def __init__(
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self._locks: dict[int, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _lock(self, session_id: int) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(session_id, threading.Lock())
+
+    def create(
         self,
-        ttl_seconds: int = 6 * 3600,
-        max_sessions: int = 200,
-        persist_dir: Path | None = None,
-    ) -> None:
-        self.ttl = ttl_seconds
-        self.max_sessions = max_sessions
-        self.persist_dir = persist_dir
-        self._sessions: dict[str, SessionEntry] = {}
-        self._lock = threading.Lock()
-
-    # ---------- публичный интерфейс ----------
-
-    def create(self, runner: InterviewRunner) -> SessionEntry:
-        with self._lock:
-            self._cleanup()
-            if len(self._sessions) >= self.max_sessions:
-                oldest = min(self._sessions.values(), key=lambda e: e.updated_at)
-                self._drop(oldest.token)
-            entry = SessionEntry(secrets.token_urlsafe(16), runner)
-            self._sessions[entry.token] = entry
-        self.save(entry)
+        runner: InterviewRunner,
+        *,
+        ttl: timedelta,
+        demo: bool = False,
+        application_id: int | None = None,
+        scenario_version_id: int | None = None,
+        model_id: str = "local",
+    ) -> SessionEntry:
+        token, digest = new_token()
+        now = utcnow()
+        with self.db.session() as s:
+            row = InterviewSession(
+                token_hash=digest,
+                application_id=application_id,
+                demo=demo,
+                model_id=model_id,
+                scenario_version_id=scenario_version_id,
+                invited_at=now,
+                expires_at=now + ttl,
+                runner_blob=pickle.dumps(runner),
+            )
+            s.add(row)
+            s.flush()
+            runner.trace_context = {
+                **runner.trace_context,
+                "session_id": row.id,
+                "application_id": application_id,
+            }
+            row.runner_blob = pickle.dumps(runner)
+            entry = self._entry(row, runner)
+        entry.token = token
         return entry
 
     def get(self, token: str) -> SessionEntry | None:
-        if not TOKEN_RE.match(token):
+        if not TOKEN_RE.match(token or ""):
             return None
-        with self._lock:
-            self._cleanup()
-            entry = self._sessions.get(token) or self._load(token)
-            if entry:
-                entry.updated_at = time.time()
-            return entry
-
-    def save(self, entry: SessionEntry) -> None:
-        """Записать состояние на диск (после каждого изменения сессии)."""
-        entry.updated_at = time.time()
-        if not self.persist_dir:
-            return
-        try:
-            self.persist_dir.mkdir(parents=True, exist_ok=True)
-            path = self.persist_dir / f"{entry.token}.pkl"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(pickle.dumps(entry.runner))
-            os.replace(tmp, path)  # атомарно: при сбое не останется половины файла
-        except OSError as e:
-            log.warning("не удалось сохранить сессию %s: %s", entry.token[:6], e)
-
-    def __len__(self) -> int:
-        return len(self._sessions)
-
-    # ---------- внутреннее ----------
-
-    def _path(self, token: str) -> Path | None:
-        return self.persist_dir / f"{token}.pkl" if self.persist_dir else None
-
-    def _load(self, token: str) -> SessionEntry | None:
-        path = self._path(token)
-        if not path or not path.exists():
-            return None
-        if time.time() - path.stat().st_mtime > self.ttl:
-            path.unlink(missing_ok=True)
-            return None
-        try:
-            runner = pickle.loads(path.read_bytes())
-        except Exception as e:  # повреждённый файл или несовместимая версия кода
-            log.warning("не удалось загрузить сессию %s: %s", token[:6], e)
-            return None
-        entry = SessionEntry(token, runner)
-        self._sessions[token] = entry
+        with self.db.session() as s:
+            row = s.query(InterviewSession).filter_by(token_hash=hash_token(token)).one_or_none()
+            if row is None:
+                return None
+            entry = self._entry(row, pickle.loads(row.runner_blob))
+        entry.token = token
         return entry
 
-    def _drop(self, token: str) -> None:
-        self._sessions.pop(token, None)
-        path = self._path(token)
-        if path:
-            path.unlink(missing_ok=True)
+    def get_by_id(self, session_id: int) -> SessionEntry | None:
+        with self.db.session() as s:
+            row = s.get(InterviewSession, session_id)
+            return self._entry(row, pickle.loads(row.runner_blob)) if row else None
 
-    def _cleanup(self) -> None:
-        now = time.time()
-        for token in [t for t, e in self._sessions.items() if now - e.updated_at > self.ttl]:
-            self._drop(token)
-        if self.persist_dir and self.persist_dir.exists():
-            for path in self.persist_dir.glob("*.pkl"):
-                if now - path.stat().st_mtime > self.ttl:
-                    path.unlink(missing_ok=True)
+    def save(self, entry: SessionEntry) -> None:
+        """Состояние и новые записи трассировки — в одной транзакции."""
+        r = entry.runner
+        saved = getattr(r, "traces_saved", 0)
+        new_calls = r.llm_log[saved:]
+        r.traces_saved = len(r.llm_log)
+        with self.db.session() as s:
+            row = s.get(InterviewSession, entry.id)
+            row.runner_blob = pickle.dumps(r)
+            row.closed = entry.closed
+            if entry.demo:  # демо живёт 6 часов с последней активности
+                row.expires_at = utcnow() + DEMO_TTL
+            for c in new_calls:
+                if s.get(LLMTrace, c.trace_id):
+                    continue
+                s.add(
+                    LLMTrace(
+                        trace_id=c.trace_id,
+                        session_id=entry.id,
+                        application_id=entry.application_id,
+                        purpose=c.purpose,
+                        model=c.model,
+                        prompt_version=c.prompt_version,
+                        scenario_version=getattr(r, "scenario_version", ""),
+                        started_at=c.started_at,
+                        latency_ms=c.latency_ms,
+                        ok=c.valid_json,
+                        attempts=c.attempts,
+                        error=c.error,
+                    )
+                )
 
+    def lock(self, entry: SessionEntry) -> threading.Lock:
+        """Один ход за раз: второй запрос, пока модель думает над первым, получит 409."""
+        return self._lock(entry.id)
 
-store = SessionStore(persist_dir=DEFAULT_DIR)
+    def _entry(self, row: InterviewSession, runner: InterviewRunner) -> SessionEntry:
+        return SessionEntry(
+            id=row.id,
+            runner=runner,
+            application_id=row.application_id,
+            demo=row.demo,
+            model_id=row.model_id,
+            expires_at=row.expires_at,
+            closed=row.closed,
+            lock=self._lock(row.id),
+        )

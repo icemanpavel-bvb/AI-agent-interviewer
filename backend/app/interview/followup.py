@@ -17,8 +17,9 @@ from app.llm.prompts import load_prompt, render
 from app.reporting.validators import hint_terms
 from app.schemas.scenario import Question
 
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v5"
 MAX_WORDS = 40
+RESUME_CHARS = 1200
 EXCERPT_CHARS = 400
 
 FALLBACK = "Можете дополнить ответ? Раскрыто ещё не всё, о чём спрашивает вопрос."
@@ -77,6 +78,7 @@ def make_followup(
     *,
     reveal_topics: bool = False,
     log: list[LLMCall] | None = None,
+    resume: str = "",
 ) -> str:
     prompt = load_prompt("followup", PROMPT_VERSION)
     excerpt = " ".join("\n".join(answers).split())[:EXCERPT_CHARS]
@@ -85,6 +87,8 @@ def make_followup(
         question=question.text,
         answer_excerpt=excerpt or "—",
         missing="\n".join(f"- {m}" for m in missing),
+        # ФТ-03: уточнение может опереться на резюме; только в собеседовании.
+        resume=" ".join(resume.split())[:RESUME_CHARS] if reveal_topics and resume else "—",
     )
     system = render(
         prompt.system, mode_rules=MODE_RULES["interview" if reveal_topics else "knowledge"]
