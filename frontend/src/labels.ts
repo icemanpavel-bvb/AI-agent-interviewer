@@ -31,6 +31,7 @@ export const COMPLETENESS_LABEL: Record<string, string> = {
 export const ENDED_BY_LABEL: Record<string, string> = {
   complete: "ответ полный",
   followup_limit: "исчерпан лимит уточнений",
+  question_limit: "исчерпан лимит 20 вопросов на интервью",
   dont_know: "не знает",
   off_topic: "ответы не по теме",
   stopped: "сессия прервана",

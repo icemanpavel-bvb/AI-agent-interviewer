@@ -149,3 +149,23 @@ def test_runner_pickles_without_provider():
     r.accept_consent()
     restored = pickle.loads(pickle.dumps(r))
     assert restored.provider is None and restored.transcript[-1].kind == "base_question"
+
+
+def test_interview_never_exceeds_20_questions():
+    """ПР-03: основные + уточняющие — не больше 20 за интервью, все основные заданы."""
+
+    def model(messages):
+        if "<answer>" in messages[-1]["content"]:
+            return analysis()(messages)  # всегда ничего не раскрыто
+        return FOLLOWUP
+
+    sc = load_scenario("student_course")
+    plan = sc.questions[:10]
+    r = InterviewRunner(sc, FakeLLM(default=model), plan=plan)
+    r.start()
+    while not r.finished:
+        r.handle("что-то отвечаю по теме вопроса")
+    asked = [t for t in r.transcript if t.kind in ("base_question", "followup")]
+    assert len(asked) == 20
+    assert sum(t.kind == "base_question" for t in asked) == 10
+    assert any(s.ended_by == "question_limit" for s in r.states)

@@ -16,6 +16,7 @@ FONTS = Path(__file__).parent / "fonts"
 ENDED_BY = {
     "complete": "раскрыт",
     "followup_limit": "лимит уточнений",
+    "question_limit": "лимит 20 вопросов на интервью",
     "dont_know": "«не знаю»",
     "off_topic": "ответы не по теме",
     "stopped": "интервью прервано",

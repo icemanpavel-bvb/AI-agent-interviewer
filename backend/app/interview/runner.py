@@ -70,7 +70,7 @@ class QuestionState:
     clarifications: int = 0
     probes: list[ProbeResult] = field(default_factory=list)
     completeness: str = "empty"
-    ended_by: str = ""  # complete | followup_limit | dont_know | off_topic | stopped | llm_failed
+    ended_by: str = ""  # complete | followup_limit | question_limit | dont_know | off_topic | stopped | llm_failed
     llm_failed: bool = False
     flags: list[str] = field(default_factory=list)
 
@@ -291,6 +291,7 @@ class InterviewRunner:
                 max_followups=state.question.max_followups,
                 question_index=self.index,
                 total_questions=len(self.plan),
+                followups_total=sum(s.followups for s in self.states),
             )
         )
         if step == NextStep.FOLLOWUP:
@@ -308,7 +309,12 @@ class InterviewRunner:
             self._say("followup", text, state.question.id)
             return self._reply(text, record=False)
 
-        state.ended_by = "complete" if state.completeness == "complete" else "followup_limit"
+        if state.completeness == "complete":
+            state.ended_by = "complete"
+        elif state.followups < min(state.question.max_followups, 2):
+            state.ended_by = "question_limit"  # исчерпан общий лимит в 20 вопросов
+        else:
+            state.ended_by = "followup_limit"
         return self._advance("Спасибо!")
 
     def stop(self) -> Reply:

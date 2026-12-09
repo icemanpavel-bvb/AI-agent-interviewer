@@ -17,6 +17,9 @@ MAX_BASE_QUESTIONS = 10  # собеседование: все вопросы з�
 MAX_BANK_QUESTIONS = 60  # проверка знаний: банк вопросов, из него выборка на сессию (D-006)
 MAX_SESSION_QUESTIONS_KNOWLEDGE = 20
 MAX_FOLLOWUPS = 2
+# Всего вопросов кандидату за интервью (основные + уточняющие) — не больше 20 (ПР-03).
+# Основные задаются всегда; уточнения расходуют остаток: при 10 основных — до 10 уточнений на всё интервью.
+MAX_TOTAL_QUESTIONS = 20
 MAX_PROBES = 6
 
 ScenarioKind = Literal["job_interview", "knowledge_check"]
